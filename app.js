@@ -922,7 +922,7 @@ $('#revertBtn').onclick = () => {
   l.forEach(p => { unfix(p); p.scan = null; }); undoStack.length = 0; renderAll();
   toast(`Reverted ${l.length} page${l.length > 1 ? 's' : ''} to the originals.`);
 };
-$('#scanCancel').onclick = () => { if (enhCtl) enhCtl.abort(); fetch('/api/cancel', {method:'POST'}).catch(() => {}); };   // frees the GPU instead of leaving the job running
+$('#scanCancel').onclick = () => { if (enhCtl) enhCtl.abort(); window.Enhance && Enhance.cancel(); };   // frees the GPU instead of leaving the job running
 
 const STAT = {ok:['Straightened','ok'], manual:['Adjusted by hand','ok'], check:['Check the edges','warn'], none:['No paper found','warn'], clean:['Already clean','none'], text:['Digital page, left sharp','none']};
 function statusBase(p){
@@ -1265,12 +1265,18 @@ $('#wmRestore').onclick = async () => {
 };
 
 /* ---------- AI status ---------- */
-async function refreshAI(){
-  const info = window.Enhance ? await Enhance.status() : {ai:false, reason:'Enhance module did not load'};
+async function refreshAI(userGesture){
+  const info = window.Enhance ? await Enhance.status({userGesture}) : {ai:false, reason:'Enhance module did not load'};
   $('#aiStatus').dataset.state = info.ai ? 'ready' : 'off';
-  $('#aiText').textContent = info.ai ? 'AI sharpen ready' : 'AI sharpen off';
+  $('#aiText').textContent = info.ai ? 'AI sharpen ready' : info.connect ? 'AI sharpen: connect' : 'AI sharpen off';
   $('#aiStatus').title = info.ai ? 'Runs on this Mac. Nothing is uploaded.' : info.reason;
-  $('#aiStatus').onclick = () => toast(info.ai ? 'AI sharpen is ready. It runs on this Mac, and nothing is uploaded.' : info.reason, {ms: 7000});
+  $('#aiStatus').onclick = async () => {
+    if (info.connect || (!info.ai && Enhance.hosted)){   // straight from the click: may ask the browser's one-time permission, and re-checks after you fix the cause
+      const next = await Enhance.status({userGesture: true});
+      await refreshAI(); toast(next.ai ? 'AI sharpen is ready. It runs on this Mac, and nothing is uploaded.' : next.reason, {ms: 9000}); return;
+    }
+    toast(info.ai ? 'AI sharpen is ready. It runs on this Mac, and nothing is uploaded.' : info.reason, {ms: 9000});
+  };
   const crisp = document.querySelector('input[name=level][value=crisp]');
   crisp.disabled = !info.ai; $('#crispNote').textContent = info.ai ? '' : info.reason;
   if (!info.ai && crisp.checked) document.querySelector('input[name=level][value=tidy]').checked = true;

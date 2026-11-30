@@ -30,12 +30,28 @@ Upscales soft or low-resolution pages 4x with the Real-ESRGAN model, then fits t
 
 ## Host it on Cloudflare Pages
 
-The website works without the server; only AI sharpen is unavailable there (it needs the Mac app). In Cloudflare, **Workers & Pages → Create → Pages → Connect to Git**, pick this repo, then set:
+The website works without the server. AI sharpen needs the Mac app running (see below). In Cloudflare, **Workers & Pages → Create → Pages → Connect to Git**, pick this repo, then set:
 
 - Build command: `bash build-web.sh`
 - Build output directory: `dist`
 
 Everything runs in the visitor's browser, and no file is uploaded.
+
+### AI sharpen on the hosted site
+
+The hosted page can use the AI on **your own Mac**: it talks to the PDF Stitcher app at `127.0.0.1:8765`. Nothing goes through Cloudflare or any other server. Visitors without the app see "AI sharpen: connect" (Chrome and Edge) or "AI sharpen off", and everything else works as normal.
+
+1. Start the PDF Stitcher app (or `python3 server.py`) on the Mac.
+2. Tell it which site to trust, once. Use your real address, with no path and no trailing slash. It takes effect at once, with no restart:
+
+   ```bash
+   echo "https://your-site.pages.dev" >> ~/.pdfstitcher-origins
+   ```
+
+   One address per line. Custom domains work the same way. Only `https://` sites are accepted, plus `localhost`-style hosts for development. You can also use the `PDFSTITCHER_ORIGINS` environment variable.
+3. Open the site in **Chrome, Edge or Firefox** and click **AI sharpen** at the top. Chrome asks once whether the site may connect to apps on this device (the "Local network" permission). Allow it.
+
+Safari cannot do this: it blocks web pages from reaching `127.0.0.1`. Any site not on your list is refused by the app, so other web pages cannot use your GPU.
 
 ## Built with
 

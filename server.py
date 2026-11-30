@@ -3,6 +3,10 @@
 
 Usage: python3 server.py [--port N] [--check]     (env PORT also honoured, default 8765)
 Standard library only, so it runs on the macOS system Python.
+
+The /api/* endpoints also work for a hosted copy of the page (for example on Cloudflare Pages),
+but only for sites you list in the PDFSTITCHER_ORIGINS env var or in ~/.pdfstitcher-origins
+(one origin per line, e.g. https://pdf-stitcher.pages.dev). Nothing else may call them.
 """
 import argparse
 import json
@@ -29,6 +33,11 @@ ATTEMPT_TIMEOUT = 300       # seconds per worker attempt
 STATUS_TTL = 60             # seconds to cache the "can the toolkit load" probe
 WORKER_TOO_LARGE = 3        # worker exit code for an oversized input image
 
+ORIGINS_FILE = os.path.expanduser(os.environ.get("PDFSTITCHER_ORIGINS_FILE", "~/.pdfstitcher-origins"))
+# An origin is scheme://host[:port], no path, no wildcards. https for real sites; plain http only for loopback dev hosts.
+ORIGIN_RE = re.compile(r"^(?:https://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?"
+                       r"|http://(?:localhost|[a-z0-9-]+\.localhost|127\.0\.0\.1|\[::1\]))(?::\d{1,5})?$")
+CORS_HEADERS = {"content-type", "cache-control", "pragma"}
 STATIC_FILES = {"index.html", "app.css", "app.js"}
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -56,6 +65,35 @@ _current_proc = None                 # worker process, so shutdown can kill it
 _cancel_at = 0.0                     # jobs that started before this moment are abandoned (Stop pressed)
 _spawn_lock = threading.Lock()       # makes "check _stopping, then spawn" atomic against shutdown
 _stopping = False
+
+
+_origins_cache = (None, frozenset())      # (signature of env + file, trusted origins)
+
+
+def trusted_origins():
+    """Websites allowed to call /api/* besides this server itself. Re-read whenever the file changes."""
+    global _origins_cache
+    env = os.environ.get("PDFSTITCHER_ORIGINS", "")
+    try:
+        st = os.stat(ORIGINS_FILE)
+        sig = (env, st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = (env, None, None)
+    if _origins_cache[0] != sig:
+        text = env
+        if sig[1] is not None:
+            try:
+                with open(ORIGINS_FILE, encoding="utf-8") as f:
+                    text += "\n" + f.read(65536)
+            except (OSError, UnicodeDecodeError):
+                pass
+        found = set()
+        for tok in re.split(r"[\s,]+", re.sub(r"#[^\n]*", "", text)):
+            tok = tok.strip().rstrip("/")
+            if tok and ORIGIN_RE.match(tok):
+                found.add(tok)
+        _origins_cache = (sig, frozenset(found))
+    return _origins_cache[1]
 
 
 def ai_python():
@@ -212,6 +250,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "PDFStitcher"
     sys_version = ""
     protocol_version = "HTTP/1.1"
+    cors_origin = None
     timeout = 60  # a stalled client frees its thread instead of holding it forever
 
     def log_message(self, fmt, *args):
@@ -230,7 +269,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        for k, v in (extra or {}).items():
+        hdrs = dict(extra or {})
+        if self.cors_origin:                      # a trusted website made this request: let it read the answer
+            hdrs["Access-Control-Allow-Origin"] = self.cors_origin
+            hdrs.setdefault("Vary", "Origin")
+        for k, v in hdrs.items():
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
@@ -249,7 +292,19 @@ class Handler(BaseHTTPRequestHandler):
         port = self.server.server_address[1]
         return ["localhost:%d" % port, "127.0.0.1:%d" % port]
 
+    def api_origin_ok(self):
+        """Browsers send Origin on cross-site requests. Only this server and trusted sites may use /api/*."""
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True                           # same-origin GET, curl, other local programs
+        if origin in ["http://" + h for h in self.allowed_origins()] or origin in trusted_origins():
+            self.cors_origin = origin
+            return True
+        self.fail(403, "forbidden origin", close=True)
+        return False
+
     def host_ok(self):
+        self.cors_origin = None                   # connections are reused, so reset per request
         if self.headers.get("Host") in self.allowed_origins():
             return True
         self.fail(403, "forbidden host", close=True)
@@ -262,6 +317,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         route = self.path.split("?", 1)[0]
         if route == "/api/status":
+            if not self.api_origin_ok():
+                return
             return self.reply(200, json.dumps(status_payload()).encode(),
                               extra={"Cache-Control": "no-store"})
         full = resolve_static(self.path)
@@ -279,8 +336,26 @@ class Handler(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def do_OPTIONS(self):
-        if self.host_ok():
-            self.fail(405, "method not allowed")
+        """CORS preflight, answered only for trusted sites and the exact request they are about to make."""
+        if not self.host_ok():
+            return
+        route = self.path.split("?", 1)[0]
+        method = (self.headers.get("Access-Control-Request-Method") or "").upper()
+        want = {"/api/status": "GET", "/api/enhance": "POST", "/api/cancel": "POST"}.get(route)
+        if want is None or method != want or self.headers.get("Origin") is None:
+            return self.fail(405, "method not allowed")
+        if not self.api_origin_ok():
+            return
+        asked = [h.strip().lower() for h in (self.headers.get("Access-Control-Request-Headers") or "").split(",") if h.strip()]
+        if any(h not in CORS_HEADERS for h in asked):
+            return self.fail(403, "header not allowed", close=True)
+        extra = {"Access-Control-Allow-Methods": want, "Access-Control-Max-Age": "600",
+                 "Vary": "Origin, Access-Control-Request-Headers, Access-Control-Request-Method"}
+        if asked:
+            extra["Access-Control-Allow-Headers"] = ", ".join(asked)
+        if (self.headers.get("Access-Control-Request-Private-Network") or "").lower() == "true":
+            extra["Access-Control-Allow-Private-Network"] = "true"   # older Chrome; harmless otherwise
+        self.reply(200, b"", extra=extra)
 
     def do_POST(self):
         if not self.host_ok():
@@ -288,9 +363,8 @@ class Handler(BaseHTTPRequestHandler):
         route = self.path.split("?", 1)[0]
         if route not in ("/api/enhance", "/api/cancel"):
             return self.fail(404, "not found", close=True)
-        origin = self.headers.get("Origin")
-        if origin is not None and origin not in ["http://" + h for h in self.allowed_origins()]:
-            return self.fail(403, "forbidden origin", close=True)
+        if not self.api_origin_ok():
+            return
         if route == "/api/cancel":
             cancel_jobs()
             return self.reply(200, b'{"ok": true}', extra={"Cache-Control": "no-store"})
