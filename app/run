@@ -1,0 +1,17 @@
+#!/bin/bash
+# Launcher for PDF Stitcher.app: starts the local server, then opens the UI.
+DIR="$(cd "$(dirname "$0")/../Resources/site" && pwd)"
+PORT=8765
+URL="http://localhost:$PORT/"
+
+# Replace any previous instance still holding the port
+lsof -tiTCP:$PORT -sTCP:LISTEN | xargs kill 2>/dev/null
+for i in $(seq 1 25); do lsof -tiTCP:$PORT -sTCP:LISTEN >/dev/null || break; sleep 0.2; done
+cd "$DIR" || exit 1
+(
+  for i in $(seq 1 25); do sleep 0.4; curl -sf -o /dev/null "${URL}api/status" && break; done
+  if [ -d "/Applications/Google Chrome.app" ]; then
+    open -na "Google Chrome" --args --app="$URL" --user-data-dir="$HOME/.pdfstitcher-profile" --window-size=1400,900
+  else open "$URL"; fi
+) &
+exec /usr/bin/python3 server.py --port $PORT >/tmp/pdfstitcher.log 2>&1
